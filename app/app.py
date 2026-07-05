@@ -13,39 +13,67 @@ st.set_page_config(
 )
 
 # ============================================================
-# chargement du modele et des ressources (mis en cache)
+# definition des modeles disponibles
 # ============================================================
 
+MODELS_INFO = {
+    "Random Forest": {
+        "path": "models/random_forest_multiclass.pkl",
+        "type": "sklearn",
+        "shap_compatible": True
+    },
+    "XGBoost": {
+        "path": "models/xgboost_multiclass.pkl",
+        "type": "xgboost",
+        "encoder_path": "models/label_encoder_xgb.pkl",
+        "shap_compatible": True
+    },
+    "MLP (reseau de neurones)": {
+        "path": "models/mlp_multiclass.pkl",
+        "type": "sklearn",
+        "shap_compatible": False
+    }
+}
+
 @st.cache_resource
-def load_model():
-    return joblib.load('../models/random_forest_multiclass.pkl')
+def load_model(nom_modele):
+    info = MODELS_INFO[nom_modele]
+    model = joblib.load(info["path"])
+    encoder = joblib.load(info["encoder_path"]) if "encoder_path" in info else None
+    return model, encoder
 
 @st.cache_data
 def get_feature_columns():
-    X_train = pd.read_csv('../data/processed/X_train_multi.csv')
+    X_train = pd.read_csv('data/processed/X_train_multi.csv')
     return X_train.columns.tolist()
 
 @st.cache_resource
-def get_explainer(_model):
+def get_explainer(_model, nom_modele):
     return shap.TreeExplainer(_model)
 
-# calcule le rapport de performance et la confusion matrix UNE SEULE FOIS
-# a partir des donnees de validation deja sauvegardees au jour 5-6
+def predict_with_model(nom_modele, model, encoder, X):
+    """gere la difference xgboost (labels encodes en chiffres) vs sklearn (labels texte directs)"""
+    if encoder is not None:
+        preds_encoded = model.predict(X)
+        return encoder.inverse_transform(preds_encoded)
+    return model.predict(X)
+
+# calcule le rapport de performance pour UN modele donne, sur les donnees de validation
 @st.cache_data
-def get_model_evaluation(_model):
-    X_val = pd.read_csv('../data/processed/X_val_multi.csv')
-    y_val = pd.read_csv('../data/processed/y_val_multi.csv').squeeze()
+def evaluate_model(nom_modele):
+    model, encoder = load_model(nom_modele)
+    X_val = pd.read_csv('data/processed/X_val_multi.csv')
+    y_val = pd.read_csv('data/processed/y_val_multi.csv').squeeze()
 
-    preds = _model.predict(X_val)
+    preds = predict_with_model(nom_modele, model, encoder, X_val)
     report = classification_report(y_val, preds, output_dict=True)
-    cm = confusion_matrix(y_val, preds, labels=_model.classes_)
 
-    return report, cm
+    classes = sorted(y_val.unique())
+    cm = confusion_matrix(y_val, preds, labels=classes)
 
-model = load_model()
+    return report, cm, classes
+
 feature_columns = get_feature_columns()
-explainer = get_explainer(model)
-class_names = model.classes_  # ['DoS' 'Normal' 'Probe' 'R2L' 'U2R']
 
 attack_descriptions = {
     'Normal': {
@@ -80,28 +108,6 @@ attack_descriptions = {
     }
 }
 
-# ============================================================
-# sidebar
-# ============================================================
-
-with st.sidebar:
-    st.header("🛡️ NIDS")
-    st.write("Network Intrusion Detection System")
-    st.divider()
-    uploaded_file = st.file_uploader("charge un fichier csv", type="csv")
-    st.divider()
-    st.caption("**modele :** Random Forest (multiclasse)")
-    st.caption(f"**n_estimators :** {model.n_estimators}")
-    st.caption("**dataset :** NSL-KDD")
-    st.caption("**categories :** " + ", ".join(class_names))
-
-# ============================================================
-# contenu principal
-# ============================================================
-
-st.title("🛡️ Network Intrusion Detection System")
-st.write("uploade un fichier csv de trafic reseau pour detecter le type d'attaque")
-
 columns = [
     'duration', 'protocol_type', 'service', 'flag', 'src_bytes',
     'dst_bytes', 'land', 'wrong_fragment', 'urgent', 'hot',
@@ -117,7 +123,70 @@ columns = [
     'dst_host_srv_rerror_rate', 'label', 'difficulty'
 ]
 
+# ============================================================
+# sidebar : 1er choix = fichier, 2eme choix = modele
+# ============================================================
+
+with st.sidebar:
+    st.header("🛡️ NIDS")
+    st.write("Network Intrusion Detection System")
+    st.divider()
+
+    st.write("**1. choisis un fichier**")
+    uploaded_file = st.file_uploader("charge un fichier csv", type="csv", label_visibility="collapsed")
+
+    st.write("**2. choisis un modele**")
+    nom_modele = st.selectbox(
+        "modele",
+        options=list(MODELS_INFO.keys()),
+        label_visibility="collapsed"
+    )
+
+    st.divider()
+    st.caption("**dataset :** NSL-KDD")
+    st.caption("**categories :** DoS, Normal, Probe, R2L, U2R")
+
+model, encoder = load_model(nom_modele)
+class_names = sorted(encoder.classes_) if encoder is not None else sorted(model.classes_)
+
+# ============================================================
+# contenu principal (a droite)
+# ============================================================
+
+st.title("🛡️ Network Intrusion Detection System")
+
+# --------------------------------------------------------
+# comparaison des modeles : toujours visible, aide a decider
+# --------------------------------------------------------
+st.write("### comparaison des modeles disponibles")
+st.caption("statistiques calculees sur les donnees de validation (20% des donnees, jamais vues a l'entrainement). utile pour choisir le modele le plus adapte avant l'analyse.")
+
+comparison_rows = []
+for nom in MODELS_INFO.keys():
+    report, _, _ = evaluate_model(nom)
+    comparison_rows.append({
+        "modele": nom,
+        "accuracy": report["accuracy"],
+        "recall U2R": report.get("U2R", {}).get("recall", 0),
+        "recall R2L": report.get("R2L", {}).get("recall", 0),
+        "f1 macro avg": report["macro avg"]["f1-score"]
+    })
+
+comparison_df = pd.DataFrame(comparison_rows).set_index("modele")
+st.dataframe(
+    comparison_df.style.format("{:.2f}").highlight_max(axis=0, color="#2e7d32"),
+)
+st.caption("en vert : la meilleure valeur par colonne. recall U2R/R2L = capacite a detecter les attaques rares.")
+
+st.divider()
+
+# --------------------------------------------------------
+# analyse du fichier uploade, avec le modele choisi
+# --------------------------------------------------------
+
 if uploaded_file is not None:
+    st.write(f"### analyse avec le modele : {nom_modele}")
+
     df = pd.read_csv(uploaded_file, header=None)
     df.columns = columns
 
@@ -126,22 +195,24 @@ if uploaded_file is not None:
     df_encoded = df_encoded.drop(columns=['label', 'difficulty'], errors='ignore')
     df_encoded = df_encoded.reindex(columns=feature_columns, fill_value=0)
 
-    predictions = model.predict(df_encoded)
+    predictions = predict_with_model(nom_modele, model, encoder, df_encoded)
     df['resultat'] = predictions
     total = len(df)
 
     stats = pd.Series(predictions).value_counts()
     stats_attaques = stats.drop('Normal', errors='ignore')
 
-    tab1, tab2, tab3, tab4 = st.tabs([
-        "📊 Vue d'ensemble", "📋 Detail des connexions",
-        "🔍 Explication", "🎯 Fiabilite du modele"
-    ])
+    tabs_labels = ["📊 Vue d'ensemble", "📋 Detail des connexions", "🎯 Fiabilite du modele"]
+    if MODELS_INFO[nom_modele]["shap_compatible"]:
+        tabs_labels.insert(2, "🔍 Explication")
+
+    tabs = st.tabs(tabs_labels)
+    tab_map = dict(zip(tabs_labels, tabs))
 
     # --------------------------------------------------------
-    # onglet 1 : vue d'ensemble
+    # onglet : vue d'ensemble
     # --------------------------------------------------------
-    with tab1:
+    with tab_map["📊 Vue d'ensemble"]:
         st.write(f"fichier charge : **{total} connexions** au total")
 
         cols = st.columns(len(stats))
@@ -190,9 +261,9 @@ if uploaded_file is not None:
                     st.write(f"**solutions proposees :** {info.get('solutions', '')}")
 
     # --------------------------------------------------------
-    # onglet 2 : detail des connexions
+    # onglet : detail des connexions
     # --------------------------------------------------------
-    with tab2:
+    with tab_map["📋 Detail des connexions"]:
         def couleur_ligne(val):
             return 'background-color: #ccffcc' if val == 'Normal' else 'background-color: #ffcccc'
 
@@ -205,71 +276,76 @@ if uploaded_file is not None:
         )
 
     # --------------------------------------------------------
-    # onglet 3 : explication (shap) d'une ligne choisie
+    # onglet : explication shap (seulement pour RF et XGBoost)
     # --------------------------------------------------------
-    with tab3:
-        st.write("choisis une connexion a expliquer")
-        ligne_choisie = st.selectbox(
-            "ligne",
-            options=df.index,
-            format_func=lambda i: f"ligne {i} - predit : {df.loc[i, 'resultat']}",
-            label_visibility="collapsed"
-        )
+    if "🔍 Explication" in tab_map:
+        with tab_map["🔍 Explication"]:
+            explainer = get_explainer(model, nom_modele)
 
-        if st.button("expliquer cette prediction"):
-            sample = df_encoded.iloc[[ligne_choisie]]
-            pred = predictions[ligne_choisie]
-            class_idx = list(class_names).index(pred)
-
-            shap_values_sample = explainer.shap_values(sample)
-            impacts = shap_values_sample[0, :, class_idx]
-
-            impact_df = pd.DataFrame({
-                'feature': feature_columns,
-                'valeur': sample.iloc[0].values,
-                'impact': impacts
-            })
-            impact_df['impact_abs'] = impact_df['impact'].abs()
-            top_features = impact_df.sort_values('impact_abs', ascending=False).head(8)
-
-            st.write(f"le modele a classe cette ligne comme : **{pred}**")
-
-            info = attack_descriptions.get(pred, {})
-            st.write(f"**c'est quoi :** {info.get('effet', '')}")
-            st.write(f"**causes possibles :** {info.get('causes', '')}")
-            st.write(f"**consequences possibles :** {info.get('consequences', '')}")
-            st.write(f"**solutions proposees :** {info.get('solutions', '')}")
-
-            st.write("### features qui ont le plus influence cette decision")
-            st.dataframe(
-                top_features[['feature', 'valeur', 'impact']].style.format(
-                    {'valeur': '{:.3f}', 'impact': '{:.3f}'}
-                )
+            st.write("choisis une connexion a expliquer")
+            ligne_choisie = st.selectbox(
+                "ligne",
+                options=df.index,
+                format_func=lambda i: f"ligne {i} - predit : {df.loc[i, 'resultat']}",
+                label_visibility="collapsed"
             )
 
-            fig, ax = plt.subplots(figsize=(8, 5))
-            top_sorted = top_features.iloc[::-1]
-            colors = ['#ff4b4b' if v > 0 else '#4b7bff' for v in top_sorted['impact']]
-            ax.barh(top_sorted['feature'], top_sorted['impact'], color=colors)
-            ax.axvline(0, color='black', linewidth=0.8)
-            ax.set_xlabel("impact sur la prediction")
-            ax.set_title(f"pourquoi le modele a predit : {pred}")
-            st.pyplot(fig)
-            plt.close(fig)
+            if st.button("expliquer cette prediction"):
+                sample = df_encoded.iloc[[ligne_choisie]]
+                pred = predictions[ligne_choisie]
+                class_idx = list(class_names).index(pred)
 
-            st.caption("en rouge : pousse vers cette prediction. en bleu : pousse contre.")
+                shap_values_sample = explainer.shap_values(sample)
+                impacts = shap_values_sample[0, :, class_idx]
+
+                impact_df = pd.DataFrame({
+                    'feature': feature_columns,
+                    'valeur': sample.iloc[0].values,
+                    'impact': impacts
+                })
+                impact_df['impact_abs'] = impact_df['impact'].abs()
+                top_features = impact_df.sort_values('impact_abs', ascending=False).head(8)
+
+                st.write(f"le modele a classe cette ligne comme : **{pred}**")
+
+                info = attack_descriptions.get(pred, {})
+                st.write(f"**c'est quoi :** {info.get('effet', '')}")
+                st.write(f"**causes possibles :** {info.get('causes', '')}")
+                st.write(f"**consequences possibles :** {info.get('consequences', '')}")
+                st.write(f"**solutions proposees :** {info.get('solutions', '')}")
+
+                st.write("### features qui ont le plus influence cette decision")
+                st.dataframe(
+                    top_features[['feature', 'valeur', 'impact']].style.format(
+                        {'valeur': '{:.3f}', 'impact': '{:.3f}'}
+                    )
+                )
+
+                fig, ax = plt.subplots(figsize=(8, 5))
+                top_sorted = top_features.iloc[::-1]
+                colors = ['#ff4b4b' if v > 0 else '#4b7bff' for v in top_sorted['impact']]
+                ax.barh(top_sorted['feature'], top_sorted['impact'], color=colors)
+                ax.axvline(0, color='black', linewidth=0.8)
+                ax.set_xlabel("impact sur la prediction")
+                ax.set_title(f"pourquoi le modele a predit : {pred}")
+                st.pyplot(fig)
+                plt.close(fig)
+
+                st.caption("en rouge : pousse vers cette prediction. en bleu : pousse contre.")
+    else:
+        st.info(f"l'explication SHAP n'est pas disponible pour {nom_modele} (modele non base sur des arbres).")
 
     # --------------------------------------------------------
-    # onglet 4 : fiabilite du modele (metriques + confusion matrix)
+    # onglet : fiabilite du modele choisi
     # --------------------------------------------------------
-    with tab4:
-        st.write("### performance du modele sur les donnees de validation")
-        st.caption("ces chiffres viennent de l'evaluation faite pendant l'entrainement (20% des donnees, jamais vues par le modele).")
+    with tab_map["🎯 Fiabilite du modele"]:
+        st.write(f"### performance de {nom_modele} sur les donnees de validation")
+        st.caption("ces chiffres viennent de l'evaluation faite sur 20% des donnees, jamais vues par le modele.")
 
-        report, cm = get_model_evaluation(model)
+        report, cm, classes = evaluate_model(nom_modele)
 
         report_df = pd.DataFrame(report).transpose()
-        classes_only = report_df.loc[list(class_names)]
+        classes_only = report_df.loc[classes]
         st.dataframe(
             classes_only[['precision', 'recall', 'f1-score', 'support']].style.format(
                 {'precision': '{:.2f}', 'recall': '{:.2f}', 'f1-score': '{:.2f}', 'support': '{:.0f}'}
@@ -279,10 +355,12 @@ if uploaded_file is not None:
 
         st.write("### matrice de confusion")
         fig, ax = plt.subplots(figsize=(6, 6))
-        disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=class_names)
+        disp = ConfusionMatrixDisplay(confusion_matrix=cm, display_labels=classes)
         disp.plot(ax=ax, cmap='Blues', colorbar=False)
         plt.xticks(rotation=45)
         st.pyplot(fig)
         plt.close(fig)
 
         st.caption("lignes = vraie categorie, colonnes = categorie predite. la diagonale = predictions correctes.")
+else:
+    st.info("charge un fichier csv dans la barre laterale pour lancer l'analyse.")
