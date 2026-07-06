@@ -2,7 +2,7 @@
 
 Système de détection d'intrusion réseau basé sur le dataset **NSL-KDD**, avec classification multi-classe des attaques, explicabilité SHAP, et une interface web interactive permettant de comparer plusieurs modèles de machine learning en temps réel.
 
-🔗 **Démo en ligne :** _[lien à ajouter une fois déployé sur Streamlit Community Cloud]_
+🔗🔗 **Démo en ligne :** [nids-ml-ggzqvmklamrbukaj5q7frm.streamlit.app](https://nids-ml-ggzqvmklamrbukaj5q7frm.streamlit.app/)
 
 ---
 
