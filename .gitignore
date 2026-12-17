@@ -1,4 +1,8 @@
+<<<<<<< HEAD
 .ipynb_checkpoints/
+=======
+﻿.ipynb_checkpoints/
+>>>>>>> 592c449 (Ajout .gitignore et Dockerfile, nettoyage fichiers texte)
 __pycache__/
 *.pyc
 .DS_Store
