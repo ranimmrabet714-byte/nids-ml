@@ -1,8 +1,8 @@
 ﻿streamlit
-pandas
-numpy
-scikit-learn
+pandas==2.2.3
+numpy==2.0.2
+scikit-learn==1.5.2
 xgboost
 shap
 matplotlib
-joblib
+joblib==1.4.2
